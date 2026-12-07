@@ -1,0 +1,166 @@
+x-catalog-env: &catalog-env
+  DB_HOST: catalog-db
+  DB_NAME: catalog
+  DB_USER: catalog
+  DB_PASSWORD: ${CATALOG_DB_PASSWORD:?Copiez .env.example vers .env}
+  DEPLOYED_BY: ${DEPLOYED_BY:?Renseignez votre nom dans .env}
+
+services:
+  web:
+    build: ./web
+    environment:
+      CATALOG_URL: http://catalog-api:8000
+      ORDERS_URL: http://orders-api:4000
+    ports:
+      - "127.0.0.1:${WEB_PORT:-8080}:80"
+    networks: [app-net]
+    depends_on:
+      catalog-api:
+        condition: service_healthy
+      orders-api:
+        condition: service_healthy
+    restart: unless-stopped
+
+  catalog-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: catalog
+      POSTGRES_USER: catalog
+      POSTGRES_PASSWORD: ${CATALOG_DB_PASSWORD:?Copiez .env.example vers .env}
+    volumes:
+      - catalog-data:/var/lib/postgresql/data
+    networks: [catalog-db-net]
+    healthcheck:
+      test: ["CMD-SHELL", "PGPASSWORD=$$POSTGRES_PASSWORD psql -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\" -v ON_ERROR_STOP=1 -c 'SELECT 1'"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  seed:
+    build: ./catalog-api
+    image: quickticket-catalog:local
+    command: ["python", "seed.py"]
+    environment: *catalog-env
+    networks: [catalog-db-net]
+    depends_on:
+      catalog-db:
+        condition: service_healthy
+    restart: "no"
+
+  catalog-api:
+    image: quickticket-catalog:local
+    pull_policy: never
+    environment: *catalog-env
+    networks: [app-net, catalog-db-net]
+    depends_on:
+      seed:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).close()"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  orders-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: orders
+      POSTGRES_USER: orders
+      POSTGRES_PASSWORD: ${ORDERS_DB_PASSWORD:?Copiez .env.example vers .env}
+    volumes:
+      - orders-data:/var/lib/postgresql/data
+      - ./db/orders-init.sql:/docker-entrypoint-initdb.d/orders-init.sql:ro
+    networks: [orders-db-net]
+    healthcheck:
+      test: ["CMD-SHELL", "PGPASSWORD=$$POSTGRES_PASSWORD psql -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\" -v ON_ERROR_STOP=1 -c 'SELECT 1 FROM orders LIMIT 1'"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  orders-api:
+    build: ./orders-api
+    environment:
+      DB_HOST: orders-db
+      DB_NAME: orders
+      DB_USER: orders
+      DB_PASSWORD: ${ORDERS_DB_PASSWORD:?Copiez .env.example vers .env}
+      CATALOG_URL: http://catalog-api:8000
+      REDIS_URL: redis://redis:6379
+    networks: [app-net, orders-db-net, queue-net]
+    depends_on:
+      orders-db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4000/healthz', {signal: AbortSignal.timeout(2000)}).then(r => {if (!r.ok) process.exit(1)}).catch(() => process.exit(1))"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - queue-data:/data
+    networks: [queue-net]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  worker:
+    build: ./worker
+    environment:
+      REDIS_URL: redis://redis:6379
+      ORDERS_URL: http://orders-api:4000
+      SMTP_HOST: mailpit
+      DEPLOYED_BY: ${DEPLOYED_BY:?Renseignez votre nom dans .env}
+    networks: [queue-net, mail-net]
+    depends_on:
+      orders-api:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mailpit:
+        condition: service_healthy
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  mailpit:
+    image: axllent/mailpit:v1.27
+    environment:
+      MP_DATABASE: /data/mailpit.db
+    ports:
+      - "127.0.0.1:${MAILPIT_PORT:-8025}:8025"
+    volumes:
+      - mail-data:/data
+    networks: [mail-net]
+    healthcheck:
+      test: ["CMD", "/mailpit", "readyz"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+networks:
+  app-net:
+  catalog-db-net:
+    internal: true
+  orders-db-net:
+    internal: true
+  queue-net:
+    internal: true
+  mail-net:
+
+volumes:
+  catalog-data:
+  orders-data:
+  queue-data:
+  mail-data:
